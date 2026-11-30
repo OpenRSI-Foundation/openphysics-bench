@@ -1,0 +1,6 @@
+/tasks/
+/answer_keys/
+/EXECUTABLES.txt
+/.cache/
+__pycache__/
+*.pyc
