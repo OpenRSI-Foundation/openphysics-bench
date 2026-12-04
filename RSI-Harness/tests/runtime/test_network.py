@@ -294,6 +294,48 @@ def test_allowlist_pins_resolved_hostnames_and_cidrs_for_the_run():
     assert not lease.allows_destination("9.9.9.9", 443)
 
 
+def test_literature_allowlist_installs_ipv4_rules_for_dual_stack_hosts():
+    enforcer, resolver, firewall = make_enforcer()
+    resolver.addresses.update(
+        {
+            "arxiv.org": ("151.101.3.42", "2a04:4e42::554"),
+            "api.openai.com": ("162.159.140.245", "2606:4700:7::f3"),
+        }
+    )
+    provider = PinnedEndpoint(
+        "api.openai.com", 443, (ipaddress.ip_address("162.159.140.245"),)
+    )
+    lease = enforcer.apply(
+        ContainerRef(container_id="work", role="work"),
+        NetworkPolicy(mode="allowlist", allowlist=("arxiv.org", "api.openai.com")),
+        network=managed("work", "work"),
+        api_endpoints=(provider,),
+    )
+    assert firewall.is_installed(lease.rule_id, lease.rules)
+    rules = DockerIptablesFirewallBackend(object())._compiled_forward_rules(
+        lease.rules, lease.rule_id
+    )
+    assert (("-d", "151.101.3.42/32"), "ACCEPT") in rules
+    assert lease.allows_url("https://api.openai.com/v1/responses")
+    assert rules[-1] == ((), "REJECT")
+    assert not lease.allows_destination("185.199.108.153", 443)  # benchmark site
+    assert not lease.allows_destination("140.82.114.3", 443)  # GitHub
+    assert not lease.allows_destination("3.168.73.38", 443)  # Hugging Face
+    assert not lease.allows_destination("2a04:4e42::554", 443)
+
+
+def test_allowlist_rejects_ipv6_only_names_before_installing_rules():
+    enforcer, resolver, firewall = make_enforcer()
+    resolver.addresses["literature.test"] = ("2a04:4e42::554",)
+    with pytest.raises(SetupError, match="has no IPv4 address"):
+        enforcer.apply(
+            ContainerRef(container_id="work", role="work"),
+            NetworkPolicy(mode="allowlist", allowlist=("literature.test",)),
+            network=managed("work", "work"),
+        )
+    assert not firewall.installed
+
+
 def test_firewall_permission_probe_fails_before_any_rules_are_installed():
     enforcer, _, firewall = make_enforcer(probe_result=False)
 

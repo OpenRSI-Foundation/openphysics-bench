@@ -968,6 +968,13 @@ class NetworkPolicyEnforcer:
                     raise SetupError(
                         f"allowlist hostname {entry!r} resolved ambiguously: {error}"
                     ) from error
+                # Managed Docker bridges are IPv4-only. Keep usable A records
+                # for dual-stack names; explicit CIDRs still reach backend validation.
+                candidates = tuple(item for item in candidates if item.version == 4)
+                if not candidates:
+                    raise SetupError(
+                        f"allowlist hostname {entry!r} has no IPv4 address"
+                    )
             networks.extend(
                 network
                 for network in candidates
