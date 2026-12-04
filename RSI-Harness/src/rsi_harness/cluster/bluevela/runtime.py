@@ -3141,6 +3141,11 @@ def require_cluster_isolation(task: Any, apptainer: Any, *, multi_node: bool) ->
     other than Oracle (its CLI needs the provider proxy), pinned Judge model
     egress and a Judge sandbox environment are refused.
     """
+    if getattr(task, "opb_egress", False):
+        raise SetupError(
+            "Apptainer does not support the OpenPhysics Bench egress proxy. "
+            "Apply the runner-level fallback in docs/openphysics-egress.md."
+        )
     seccomp = apptainer.network_isolation == "seccomp"
     if multi_node and (seccomp or apptainer.process_namespaces == "harness"):
         raise SetupError(

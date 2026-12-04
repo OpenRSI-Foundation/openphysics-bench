@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -45,6 +46,7 @@ from rsi_harness.models import (
     EvaluationRequest,
     ManagedNetwork,
     ManagedWorkdirVolume,
+    NetworkPolicy,
     RootfsSnapshotLease,
     RootfsSnapshotMode,
     RunRequest,
@@ -53,6 +55,7 @@ from rsi_harness.models import (
     WorkQuiescence,
     describe_provider_stop,
 )
+from rsi_harness.runtime import opb_egress
 from rsi_harness.runtime.artifacts import RunArtifactWriter
 from rsi_harness.runtime.coordinator import (
     EmbeddedSubmissionServerFactory,
@@ -280,6 +283,8 @@ def _agent_endpoints(
     proxies = tuple(
         dict.fromkeys(environment[key] for key in proxy_keys if environment.get(key))
     )
+    if definition.opb_egress:
+        proxies = ()
     if definition.agent.network.mode == "no-network" and not (providers or proxies):
         raise SetupError(
             "no-network Agent requires a registered default API base URL, "
@@ -968,6 +973,8 @@ class _ProductionRunComposition:
         self.started_server: Any = None
         self.planned_work_network: str | None = None
         self.work_network: ManagedNetwork | None = None
+        self.opb_egress_image: str | None = None
+        self.opb_egress_sidecar: opb_egress.EgressSidecar | None = None
         self.planned_workdir_volume: ManagedWorkdirVolume | None = None
         self.workdir_volume: ManagedWorkdirVolume | None = None
         self.planned_work_policy: NetworkPolicyLease | None = None
@@ -1188,6 +1195,13 @@ class _ProductionRunComposition:
         return preparation.gpu_plan
 
     def prepare_images(self, definition: Any) -> Any:
+        if definition.opb_egress:
+            if is_desktop(self.client):
+                raise SetupError(
+                    "OpenPhysics Bench egress requires Linux Docker. "
+                    "See the benchmark fallback instructions."
+                )
+            self.opb_egress_image = opb_egress.build(self.client)
         selected = create_agent(definition.agent.name, self.rsi_loop_config)
         images = DockerImageBuilder(
             self.client,
@@ -1419,6 +1433,8 @@ class _ProductionRunComposition:
         return network
 
     def remove_network(self, network: ManagedNetwork) -> None:
+        if self.opb_egress_sidecar is not None:
+            self.opb_egress_sidecar.close()
         if self.work_provisioner is None:
             raise RuntimeError("Work network provisioner is unavailable")
         self.work_provisioner.remove_network(network)
@@ -1528,6 +1544,22 @@ class _ProductionRunComposition:
             **({"sandbox_socket_dir": endpoint.directory} if endpoint else {}),
             work_public_tests=plan.task.verifier.visibility == "public",
         )
+        if plan.task.opb_egress:
+            if self.opb_egress_image is None:
+                raise SetupError("OpenPhysics Bench egress image is missing")
+            model_hosts = tuple(endpoint.hostname for endpoint in self.api_endpoints)
+            custom = os.environ.get("OPB_MODEL_API_HOSTS", "")
+            self.opb_egress_sidecar = opb_egress.EgressSidecar(
+                self.client,
+                image=self.opb_egress_image,
+                gateway=self.bridge_gateway,
+                model_hosts=(*model_hosts, *custom.split(",")),
+                labels={
+                    **self.work_runtime.recovery_labels,
+                    "rsi-harness.role": "helper",
+                },
+            )
+            self.opb_egress_sidecar.start()
         try:
             self.agent = self.agent_adapter_factory(
                 self.rsi_loop_config, self.work_runtime
@@ -1560,6 +1592,9 @@ class _ProductionRunComposition:
             and runtime_template_name(template) is None
         }
         container_environment.setdefault("HOME", "/home/agent")
+        container_environment.update(self._opb_proxy_environment())
+        work_endpoints = self._work_endpoints(plan)
+        work_policy = self._work_policy(plan)
         try:
             if self.work_runtime is None or self.artifacts is None:
                 raise RuntimeError("Work runtime feedback authority is unavailable")
@@ -1621,18 +1656,18 @@ class _ProductionRunComposition:
                     environment=tuple(sorted(container_environment.items())),
                     # Match the firewall's pinned service IPs without requiring
                     # external DNS from a no-network Work container.
-                    extra_hosts=tuple(
+                    extra_hosts=()
+                    if plan.task.opb_egress
+                    else tuple(
                         dict.fromkeys(
                             (endpoint.hostname, str(address))
-                            for endpoint in self.api_endpoints
+                            for endpoint in work_endpoints
                             for address in endpoint.addresses
                         )
                     ),
                     # Its bridge routes to the pinned endpoints, so keep
                     # Docker's resolver from forwarding other names out.
-                    dns=no_network_dns_servers(
-                        plan.task.agent.network.mode, bool(self.api_endpoints)
-                    ),
+                    dns=no_network_dns_servers(work_policy.mode, bool(work_endpoints)),
                     mounts=(
                         ContainerMount(
                             source=self._work_feedback_dir(plan),
@@ -1692,6 +1727,27 @@ class _ProductionRunComposition:
     def _api_endpoints(self) -> tuple[PinnedEndpoint, ...]:
         return self.api_endpoints
 
+    def _work_policy(self, plan: Any) -> NetworkPolicy:
+        if plan.task.opb_egress:
+            return NetworkPolicy(mode="no-network")
+        return plan.task.agent.network
+
+    def _work_endpoints(self, plan: Any) -> tuple[PinnedEndpoint, ...]:
+        if not plan.task.opb_egress:
+            return self._api_endpoints()
+        sidecar = self.opb_egress_sidecar
+        if sidecar is None or sidecar.endpoint is None:
+            raise SetupError("OpenPhysics Bench egress endpoint is unavailable")
+        return (sidecar.endpoint,)
+
+    def _opb_proxy_environment(self) -> dict[str, str]:
+        sidecar = self.opb_egress_sidecar
+        if sidecar is None:
+            return {}
+        if sidecar.endpoint is None:
+            raise SetupError("OpenPhysics Bench egress endpoint is unavailable")
+        return opb_egress.environment(sidecar.endpoint, self.bridge_gateway)
+
     def plan_work_policy(
         self, plan: Any, work: ContainerRef, network: ManagedNetwork
     ) -> str:
@@ -1699,9 +1755,9 @@ class _ProductionRunComposition:
             raise RuntimeError("network enforcer is unavailable")
         self.planned_work_policy = self.enforcer.plan(
             work,
-            plan.task.agent.network,
+            self._work_policy(plan),
             network=network,
-            api_endpoints=self._api_endpoints(),
+            api_endpoints=self._work_endpoints(plan),
             control_endpoints=self._control_endpoint(),
         )
         return self.planned_work_policy.rule_id
@@ -1715,9 +1771,9 @@ class _ProductionRunComposition:
             raise RuntimeError("Work policy was not planned")
         lease = self.enforcer.apply(
             work,
-            plan.task.agent.network,
+            self._work_policy(plan),
             network=network,
-            api_endpoints=self._api_endpoints(),
+            api_endpoints=self._work_endpoints(plan),
             control_endpoints=self._control_endpoint(),
             planned=self.planned_work_policy,
         )
@@ -1746,6 +1802,22 @@ class _ProductionRunComposition:
         if self.work_runtime is None:
             raise RuntimeError("Work runtime is unavailable")
         self.work_runtime.start(work)
+        sidecar = self.opb_egress_sidecar
+        if sidecar is not None:
+            certificate = shlex.quote(sidecar.certificate)
+            target = shlex.quote(opb_egress.LOCAL_CA)
+            result = self.work_runtime.exec(
+                work,
+                (
+                    "sh",
+                    "-c",
+                    f"printf %s {certificate} > {target} && update-ca-certificates",
+                ),
+                user="0",
+                timeout_seconds=30,
+            )
+            if result.exit_code != 0:
+                raise SetupError("OpenPhysics Bench egress CA installation failed")
         self.event_callback("work_started", work.container_id)
 
     def remove_work(self, work: ContainerRef) -> None:
@@ -1802,6 +1874,7 @@ class _ProductionRunComposition:
                 and runtime_template_name(template) is not None
             }
             exec_environment.update(prepared.environment)
+            exec_environment.update(self._opb_proxy_environment())
             exec_environment[NVIDIA_VISIBLE_DEVICES_ENV] = nvidia_visible_devices_value(
                 plan.gpu_plan.work
             )
